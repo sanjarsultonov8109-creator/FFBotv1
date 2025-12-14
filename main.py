@@ -2,14 +2,16 @@
 import asyncio
 import os
 import random
+import shutil
 import time
 import logging
+from datetime import datetime
 from typing import Optional
 
 from decouple import config
 from openai import AsyncOpenAI
 
-from database import get_setting, set_setting
+from database import get_setting, set_setting, delete_setting
 
 from ai_service import get_ai_response
 from aiogram import Bot, Dispatcher, F
@@ -29,6 +31,9 @@ USER_AI_LOCK = {}
 ACTIVE_AI_REQUEST = set()   # aylangan foydalanuvchilar ro'yxati
 
 ACTIVE_AI = set()
+
+PROOF_CHANNEL_SETTING_KEY = "proof_channel_id"
+PROOF_CHANNEL_BUTTON = "proof_channel_link"
 
 
 OPENAI_API_KEY = config("OPENAI_API_KEY")
@@ -55,6 +60,10 @@ from database import (
     add_withdraw_notification, get_withdraw_notifications,
     # Rank (Liga) maydonlari:
     get_rank_fields, update_rank_fields,
+    # Backup:
+    backup_database,
+    # AI limitlari:
+    increment_limit, check_limit,
 )
 
 DEVICE_KEYWORDS = [
@@ -75,6 +84,102 @@ if not BOT_TOKEN:
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
+
+AI_REQUEST_TIMEOUT = int(os.getenv("AI_REQUEST_TIMEOUT", "45"))
+AI_DEVICE_TIMEOUT = int(os.getenv("AI_DEVICE_TIMEOUT", "12"))
+AI_FALLBACK_MESSAGE = (
+    "AI serveri hozircha javob bermayapti.\n"
+    "Iltimos, birozdan so'ng qayta urinib ko'ring."
+)
+
+
+def normalize_proof_channel_value(raw: str) -> str | None:
+    """
+    Admin kiritgan kanal @username, https://t.me/link yoki ID ko'rinishida bo'lishi mumkin.
+    Tozalangan qiymat '@channel' yoki '-100...' ko'rinishida qaytadi.
+    """
+    if raw is None:
+        return None
+    value = raw.strip()
+    if not value:
+        return None
+
+    lowered = value.lower()
+    if lowered in {"0", "none", "null", "off"}:
+        return None
+
+    if value.startswith(("http://", "https://", "tg://")):
+        marker = "t.me/"
+        if marker in value:
+            after = value.split(marker, 1)[1]
+            slug = after.split("?")[0].strip().strip("/")
+            slug = slug.lstrip("@")
+            if not slug:
+                raise ValueError("Kanal username aniqlanmadi.")
+            return f"@{slug}"
+        raise ValueError("Faqat https://t.me/ ko'rinishidagi havolalar qabul qilinadi.")
+
+    if value.startswith("@"):
+        username = value[1:].strip()
+        if not username:
+            raise ValueError("Username bo'sh bo'lishi mumkin emas.")
+        return f"@{username}"
+
+    try:
+        int(value)
+        return value
+    except ValueError:
+        raise ValueError("Kanal ID faqat raqamlardan iborat bo'lishi kerak yoki @username ishlating.")
+
+
+def resolve_proof_chat_id(value: str | None) -> str | int | None:
+    if not value:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    if value.startswith("@"):
+        return value
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def build_proof_channel_url(value: str | None) -> str | None:
+    if not value:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    if value.startswith("@"):
+        return f"https://t.me/{value[1:]}"
+    return None
+
+
+async def get_proof_channel_value() -> str | None:
+    value = await get_setting(PROOF_CHANNEL_SETTING_KEY)
+    if not value:
+        return None
+    value = value.strip()
+    return value or None
+
+
+async def build_proof_button() -> InlineKeyboardButton:
+    channel_value = await get_proof_channel_value()
+    if not channel_value:
+        return InlineKeyboardButton(text="📜 Isbotlar", callback_data=PROOF_CHANNEL_BUTTON)
+    url = build_proof_channel_url(channel_value)
+    if url:
+        return InlineKeyboardButton(text="📜 Isbotlar", url=url)
+    return InlineKeyboardButton(text="📜 Isbotlar", callback_data=PROOF_CHANNEL_BUTTON)
+
+
+async def build_proof_keyboard() -> Optional[InlineKeyboardMarkup]:
+    button = await build_proof_button()
+    if not button:
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=[[button]])
 from aiogram.filters import BaseFilter
 
 class AILockFilter(BaseFilter):
@@ -133,6 +238,11 @@ class SuspensionInput(StatesGroup):
 
 class GiveAlmaz(StatesGroup):
     WAIT = State()
+
+
+class ProofChannelSetup(StatesGroup):
+    WAITING = State()
+
 
 class AiMenuStates(StatesGroup):
     ROOT = State()
@@ -193,6 +303,17 @@ RANK_LEVELS = [
     {"name": "Master",     "emoji": "🔱", "min": 750, "max": 1499},
     {"name": "GrandMaster","emoji": "👑🔥", "min": 1500, "max": 10_000_000},
 ]
+
+AI_DAILY_LIMITS = {
+    "Bronze": {"chat": 10, "voice": 4, "device": 2, "nick": 3},
+    "Silver": {"chat": 13, "voice": 3, "device": 3, "nick": 5},
+    "Gold": {"chat": 15, "voice": 4, "device": 4, "nick": 6},
+    "Diamond": {"chat": 17, "voice": 5, "device": 5, "nick": 7},
+    "Master": {"chat": 20, "voice": 7, "device": 7, "nick": 8},
+    "GrandMaster": {"chat": 30, "voice": 10, "device": 10, "nick": 10},
+}
+
+DEFAULT_AI_LIMITS = AI_DAILY_LIMITS["Bronze"]
 
 
 def _get_rank_info(score: int):
@@ -320,6 +441,8 @@ admin_menu = ReplyKeyboardMarkup(
         [KeyboardButton(text="🧩 Majburiy kanallar"), KeyboardButton(text="🛡 Admin boshqaruvi")],
         [KeyboardButton(text="💎 Qo‘lda almaz berish"), KeyboardButton(text="📈 Statistika")],
         [KeyboardButton(text="⏳ Tanaffus berish")], [KeyboardButton(text="🔧 Referal almaz qiymati")],
+        [KeyboardButton(text="📜 Isbotlar kanali")],
+        [KeyboardButton(text="💾 Backup yaratish")],
         [KeyboardButton(text="⬅️ Chiqish")],
     ], resize_keyboard=True
 )
@@ -327,6 +450,23 @@ admin_menu = ReplyKeyboardMarkup(
 back_kb = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text="⬅️ Orqaga")]],
     resize_keyboard=True
+)
+
+AI_LIMIT_HELP_KB = InlineKeyboardMarkup(
+    inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="Limitlarni qanday oshiraman?",
+                callback_data="limit_how"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="Ligalar va kunlik limitlar",
+                callback_data="limit_info"
+            )
+        ],
+    ]
 )
 
 
@@ -422,6 +562,75 @@ async def guard_common(message: Message, allow_ai: bool = False) -> bool:
     return False
 
 
+async def resolve_user_league(user_id: int) -> str:
+    """
+    Bazadagi rank_level qiymatini qaytaradi, bo'sh bo'lsa default Bronze.
+    """
+    _, level = await get_rank_fields(user_id)
+    if level in AI_DAILY_LIMITS:
+        return level
+    return "Bronze"
+
+
+def get_league_limits(league: str) -> dict:
+    return AI_DAILY_LIMITS.get(league, DEFAULT_AI_LIMITS)
+
+
+async def send_limit_reached_message(message: Message, league: str, league_limits: dict):
+    text = (
+        "❌ Bugungi AI limitlaring tugagan!\n\n"
+        f"🎖 Liga: <b>{league}</b>\n\n"
+        "📌 Kunlik cheklovlar:\n"
+        f"🤖 AI Suhbat: <b>{league_limits['chat']}</b>\n"
+        f"🎭 Personaj ovozi: <b>{league_limits['voice']}</b>\n"
+        f"✨ Nickname AI: <b>{league_limits['nick']}</b>\n"
+        f"⚙️ Qurilma sozlama: <b>{league_limits['device']}</b>\n\n"
+        "⏳ Limitlar har kuni 00:00 da avtomatik tiklanadi."
+    )
+    await message.answer(text, parse_mode="HTML", reply_markup=AI_LIMIT_HELP_KB)
+
+
+async def ensure_ai_limit(message: Message, limit_key: str) -> Optional[dict]:
+    """
+    Limit tekshiradi. Ruxsat berilsa kontekstni qaytaradi, aks holda xabar yuboradi.
+    """
+    uid = message.from_user.id
+    league = await resolve_user_league(uid)
+    league_limits = get_league_limits(league)
+    used = await check_limit(uid, limit_key)
+    if used >= league_limits[limit_key]:
+        await send_limit_reached_message(message, league, league_limits)
+        return None
+
+    return {
+        "user_id": uid,
+        "league": league,
+        "limits": league_limits,
+        "limit_key": limit_key,
+    }
+
+
+def compute_remaining(limit_ctx: dict, usage_totals: dict) -> tuple[int, int]:
+    """
+    limit_ctx – ensure_ai_limit qaytargan ma'lumotlar
+    usage_totals – increment_limit yoki get_today_limits natijasi
+    """
+    key = limit_ctx["limit_key"]
+    total = limit_ctx["limits"][key]
+    used = usage_totals.get(key, 0)
+    remaining = total - used
+    if remaining < 0:
+        remaining = 0
+    return remaining, total
+
+
+def format_limit_footer(remaining: int, total: int, html: bool = False) -> str:
+    value = f"{remaining}/{total}"
+    if html:
+        return f"Qolgan limit: <b>{value}</b>"
+    return f"Qolgan limit: {value}"
+
+
 # ---- Withdraw admin xabarlarini yangilash helperi ----
 async def update_withdraw_admin_messages(request_id: int, status_label: str):
     notifications = await get_withdraw_notifications(request_id)
@@ -463,6 +672,44 @@ async def update_withdraw_admin_messages(request_id: int, status_label: str):
             await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
         except Exception as e:
             log.warning("withdraw msg edit failed: %s", e)
+
+
+async def send_proof_receipt(request_id: int, user_id: int, amount: int, ff_id: Optional[str]):
+    """
+    Tasdiqlangan withdraw uchun isbotlar kanaliga chek yuboradi.
+    Kanal sozlanmagan bo'lsa jim ishlaydi.
+    """
+    channel_value = await get_proof_channel_value()
+    chat_id = resolve_proof_chat_id(channel_value)
+    if not chat_id:
+        return
+
+    user = await get_user(user_id)
+    username = user[1] if user else None
+    mention = f"@{username}" if username else f"ID: {user_id}"
+    verified_refs = await count_verified_referrals(user_id)
+    ff_value = ff_id or "Ko'rsatilmagan"
+    now = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+
+    text = (
+        "✅ <b>Almaz yechish tasdiqlandi</b>\n\n"
+        f"👤 Foydalanuvchi: {mention} (ID: <code>{user_id}</code>)\n"
+        f"🎮 Free Fire ID: <code>{ff_value}</code>\n"
+        f"💎 Miqdor: <b>{amount} Almaz</b>\n"
+        f"👥 Umumiy tasdiqlangan takliflari: <b>{verified_refs}</b>\n"
+        f"🆔 So'rov ID: <code>{request_id}</code>\n"
+        f"🕒 Tasdiqlangan vaqt: {now}"
+    )
+
+    try:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode="HTML",
+            disable_web_page_preview=True
+        )
+    except Exception as exc:
+        log.warning("Isbotlar kanaliga yuborib bo'lmadi (%s): %s", channel_value, exc)
 
 
 async def notify_admins_about_withdraw(request_id: int):
@@ -537,29 +784,111 @@ async def cmd_start(message: Message, state: FSMContext):
     # ➤ Blok tekshiruvi
     blocked, remain_local = is_blocked(user_id)
     if blocked:
-        await message.answer(f"🚫 Siz bloklangansiz. ⏳ {remain_local} soniyadan so‘ng urinib ko‘ring.")
+        await message.answer(f"🚫 Siz bloklangansiz. ⏳ {remain_local} soniyadan so'ng urinib ko'ring.")
         return
 
     if user_id in BLOCKED_USERS and BLOCKED_USERS[user_id] <= time.time():
         BLOCKED_USERS.pop(user_id, None)
 
+    # ============================================================
+    #   🔥 1) REFERRAL ID-ni ANIQLASH VA STATE'GA SAQLASH
+    # ============================================================
+    ref_id = None
+    payload = (message.text or "").replace("/start", "", 1).strip()
+
+    # State'dan avvalgi ref_id ni tekshiramiz
+    state_data = await state.get_data()
+    saved_ref_id = state_data.get("referral_id")
+
+    if payload:
+        first = payload.split()[0]
+
+        if first.startswith("ref_"):
+            cleaned = first.split("\n")[0].split("?")[0].split("@")[0]
+            try:
+                ref_id = int(cleaned.replace("ref_", ""))
+            except:
+                ref_id = None
+        elif first.isdigit():
+            ref_id = int(first)
+
+    # Self-referral blok
+    if ref_id == user_id:
+        ref_id = None
+
+    # Agar yangi ref_id topilmasa, avvalgi state'dan olamiz
+    if ref_id is None and saved_ref_id:
+        ref_id = saved_ref_id
+
+    # Ref_id ni state'ga saqlaymiz (keyingi foydalanish uchun)
+    if ref_id:
+        await state.update_data(referral_id=ref_id)
+
+    # ============================================================
+    #   🔥 2) USERNI DARHOL BAZAGA YOZAMIZ (tekshiruvlardan OLDIN!)
+    # ============================================================
+    existing_before = await get_user(user_id)
+    is_new_user = existing_before is None
+
+    # 🔥 KRITIK: User bazada yo'q bo'lsa - DARHOL yaratamiz
+    if is_new_user:
+        await add_user(user_id, message.from_user.username, ref_id)
+        
+        # 🔥 Yangi user uchun referral yozuvini ham DARHOL yaratamiz
+        if ref_id:
+            actual_ref = await get_ref_by(user_id)
+            if actual_ref and actual_ref == ref_id:
+                try:
+                    await create_referral(ref_id, user_id)
+
+                    # --------------- 1-XABAR (Yangi Taklif) ---------------
+                    try:
+                        invited_label = format_user_short(
+                            message.from_user.first_name,
+                            message.from_user.username
+                        )
+                        reward = await get_referral_reward()
+
+                        await bot.send_message(
+                            ref_id,
+                            "🧑‍🤝‍🧑 <b>Yangi taklif!</b>\n\n"
+                            f"Siz taklif qilgan {invited_label} botga qo'shildi.\n"
+                            "Endi u kanalga a'zo bo'lish, captcha va telefon raqam tekshiruvlaridan "
+                            "muvaffaqiyatli o'tsa —\n"
+                            f"sizga <b>{reward} Almaz</b> taqdim qilinadi! 💎",
+                            parse_mode="HTML"
+                        )
+                    except Exception as e:
+                        log.warning("Referral 1-xabar error: %s", e)
+                except Exception as e:
+                    log.warning("Referral creation error: %s", e)
+    else:
+        # Eski user uchun faqat username'ni yangilaymiz
+        await add_user(user_id, message.from_user.username, None)
+
+    # ============================================================
+    #   🔥 3) ENDI TEKSHIRUVLARNI BOSHLAYMIZ
+    # ============================================================
+    
     # ➤ Majburiy kanal tekshiruvi
     not_sub = await check_subscription(user_id)
     if not_sub:
+        # User allaqachon bazada, ref_id ham yozilgan!
         await message.answer(
-            "📣 Botdan foydalanish uchun quyidagi kanallarga obuna bo‘ling.\n"
-            "Tayyor bo‘lsangiz, <b>✅ Tekshirish</b> tugmasini bosing.",
+            "📣 Botdan foydalanish uchun quyidagi kanallarga obuna bo'ling.\n"
+            "Tayyor bo'lsangiz, <b>✅ Tekshirish</b> tugmasini bosing.",
             parse_mode="HTML",
             reply_markup=sub_required_markup(not_sub),
         )
         return
-    # Agar user hali verified bo‘lmagan bo‘lsa VA captcha state bor bo‘lsa → captcha’ni qayta ko‘rsatamiz
+
+    # Agar user hali verified bo'lmagan bo'lsa VA captcha state bor bo'lsa
     current_state = await state.get_state()
     if current_state == VerifyStates.CAPTCHA.state:
         await message.answer("🔐 Iltimos, captcha misolini yeching.")
         return
 
-    # 2) Telefon verifikatsiyasi davom etayotgan bo‘lsa
+    # Telefon verifikatsiyasi davom etayotgan bo'lsa
     if current_state == VerifyStates.PHONE.state:
         await message.answer(
             "📱 Iltimos, telefon raqamingizni ulashing.",
@@ -570,7 +899,7 @@ async def cmd_start(message: Message, state: FSMContext):
         )
         return
 
-    # ➤ Agar Captcha’da yiqilgan bo‘lsa — qayta Captcha
+    # Agar Captcha'da yiqilgan bo'lsa — qayta Captcha
     if user_id in NEED_CAPTCHA_AGAIN:
         a, op, b, ans = positive_arith()
         await state.set_state(VerifyStates.CAPTCHA)
@@ -586,84 +915,7 @@ async def cmd_start(message: Message, state: FSMContext):
         return
 
     # ============================================================
-    #   🔥 1) REFERRAL ID-ni TO'G'RI ANIQLAYMIZ
-    # ============================================================
-    ref_id = None
-    payload = (message.text or "").replace("/start", "", 1).strip()
-
-    if payload:
-        first = payload.split()[0]
-
-        if first.startswith("ref_"):
-            # ref_123?aa @bot kabi holatlarni tozalab olamiz
-            cleaned = first.split("\n")[0].split("?")[0].split("@")[0]
-            try:
-                ref_id = int(cleaned.replace("ref_", ""))
-            except:
-                ref_id = None
-
-        # Agar oddiy faqat raqam bo'lsa: "/start 123456789"
-        elif first.isdigit():
-            ref_id = int(first)
-
-    # Self-referral blok
-    if ref_id == user_id:
-        ref_id = None
-
-    # ============================================
-    #   🔥 2) FOYDALANUVCHI YANGIMI? — TO'G'RI ANIQLASH
-    # ============================================
-    existing_before = await get_user(user_id)
-    was_created = existing_before is None
-
-    # Userni bazaga yozamiz (ref_id ni shu joyda yubormaymiz)
-    await add_user(user_id, message.from_user.username, None)
-
-    # Agar bazada ref_by bo'sh bo'lsa va payload orqali ref_id bo'lsa — set qilamiz
-    if ref_id:
-        await set_ref_by_if_empty(user_id, ref_id)
-
-    # DBdan yangilab olamiz
-    existing_after = await get_user(user_id)
-    is_new = was_created
-
-    # ============================================================
-    #   🔥 3) Agar yangi user va real referrer bo'lsa → referral yozamiz
-    # ============================================================
-    if is_new and ref_id:
-        # Qo'shimcha tekshiruv: DBda ref_by haqiqatan ref_id ekanligini tasdiqlaymiz
-        actual_ref = await get_ref_by(user_id)
-
-        try:
-            if actual_ref and actual_ref == ref_id:
-                await create_referral(ref_id, user_id)
-
-                # --------------- 1-XABAR (Yangi Taklif) ---------------
-                try:
-                    invited_label = format_user_short(
-                        message.from_user.first_name,
-                        message.from_user.username
-                    )
-                    reward = await get_referral_reward()
-
-                    await bot.send_message(
-                        ref_id,
-                        "🧑‍🤝‍🧑 <b>Yangi taklif!</b>\n\n"
-                        f"Siz taklif qilgan {invited_label} botga qo‘shildi.\n"
-                        "Endi u kanalga a’zo bo‘lish, captcha va telefon raqam tekshiruvlaridan "
-                        "muvaffaqiyatli o‘tsa —\n"
-                        f"sizga <b>{reward} Almaz</b> taqdim qilinadi! 💎",
-                        parse_mode="HTML"
-                    )
-                except Exception as e:
-                    log.warning("Referral 1-xabar error: %s", e)
-            else:
-                log.info(f"Referral not created: actual_ref={actual_ref}, expected={ref_id}")
-        except Exception as e:
-            log.warning("Referral creation skipped/failed: %s", e)
-
-    # ============================================================
-    #   🔥 4) Agar user verified bo‘lmagan bo‘lsa → Captcha
+    #   🔥 4) VERIFIED BO'LMAGAN BO'LSA → CAPTCHA
     # ============================================================
     verified = await is_verified(user_id)
     if not verified:
@@ -680,16 +932,34 @@ async def cmd_start(message: Message, state: FSMContext):
         )
         return
 
-
     # ============================================================
-    #   🔥 5) Verified user → menyu
+    #   🔥 5) VERIFIED USER → MENYU
     # ============================================================
+    await state.clear()
+    
     await message.answer(
         f"✨ Xush kelibsiz, {message.from_user.first_name}!\n\n"
-        "Siz barcha tekshiruvlardan muvaffaqiyatli o‘tdingiz — endi botning barcha imkoniyatlari ochildi. 🚀\n\n"
+        "Siz barcha tekshiruvlardan muvaffaqiyatli o'tdingiz — endi botning barcha imkoniyatlari ochildi. 🚀\n\n"
         "Quyidagi menyudan keragini tanlang 👇",
         reply_markup=main_menu
-)
+    )
+
+
+# ============== CALLBACK: obunani qayta tekshirish ==============
+@dp.callback_query(F.data == "check_subs")
+async def recheck_subs(cb: CallbackQuery, state: FSMContext):
+    # State'ni TOZALAMAYMIZ - ref_id saqlanadi!
+    not_sub = await check_subscription(cb.from_user.id)
+    if not_sub:
+        return await cb.message.edit_text(
+            "⚠️ Hali barcha kanallarga obuna bo'lmagansiz.\nQuyidagilarga obuna bo'ling va qayta tekshiring.",
+            reply_markup=sub_required_markup(not_sub)
+        )
+    await cb.message.edit_text("✅ Obuna tasdiqlandi! Davom etamiz…")
+    
+    # /start ni qayta chaqiramiz
+    await cmd_start(cb.message, state)
+
 
 # ==================== CAPTCHA ====================
 @dp.message(VerifyStates.CAPTCHA)
@@ -699,7 +969,7 @@ async def handle_captcha(message: Message, state: FSMContext):
 
     if user_id in BLOCKED_USERS and BLOCKED_USERS[user_id] > now:
         remain = int(BLOCKED_USERS[user_id] - now)
-        await message.answer(f"🚫 Siz bloklangansiz. ⏳ {remain} soniyadan so‘ng urinib ko‘ring.")
+        await message.answer(f"🚫 Siz bloklangansiz. ⏳ {remain} soniyadan so'ng urinib ko'ring.")
         return
 
     data = await state.get_data()
@@ -708,7 +978,7 @@ async def handle_captcha(message: Message, state: FSMContext):
 
     if correct is None or time.time() > deadline:
         await state.clear()
-        await message.answer("⚠️ Captcha muddati tugadi.\n/start yuborib qayta urinib ko‘ring.")
+        await message.answer("⚠️ Captcha muddati tugadi.\n/start yuborib qayta urinib ko'ring.")
         return
 
     try:
@@ -720,20 +990,26 @@ async def handle_captcha(message: Message, state: FSMContext):
     if user_answer != int(correct):
         BLOCKED_USERS[user_id] = now + 60
         NEED_CAPTCHA_AGAIN.add(user_id)
+        
+        # ref_id ni saqlab qo'yamiz
+        ref_id = data.get("referral_id")
         await state.clear()
+        if ref_id:
+            await state.update_data(referral_id=ref_id)
+        
         await message.answer(
-            "❌ Noto‘g‘ri javob. Siz 1 daqiqaga bloklandingiz.\n"
-            "⏳ 1 daqiqadan so‘ng /start yuborib yana urinib ko‘rishingiz mumkin."
+            "❌ Noto'g'ri javob. Siz 1 daqiqaga bloklandingiz.\n"
+            "⏳ 1 daqiqadan so'ng /start yuborib yana urinib ko'rishingiz mumkin."
         )
         return
 
-    # To‘g‘ri bo‘lsa:
+    # To'g'ri bo'lsa:
     NEED_CAPTCHA_AGAIN.discard(user_id)
 
     if await is_verified(user_id):
         await state.clear()
         await message.answer(
-            f"✅ To‘g‘ri! Captcha tasdiqlandi.\n\n"
+            f"✅ To'g'ri! Captcha tasdiqlandi.\n\n"
             f"👋 Salom, {message.from_user.first_name}!\nQuyidagi menyudan tanlang 👇",
             reply_markup=main_menu
         )
@@ -741,15 +1017,16 @@ async def handle_captcha(message: Message, state: FSMContext):
 
     await state.set_state(VerifyStates.PHONE)
     await message.answer(
-        "📞 Endi o‘z telefon raqamingizni tasdiqlang.",
+        "📞 Endi o'z telefon raqamingizni tasdiqlang.",
         reply_markup=ReplyKeyboardMarkup(
             keyboard=[
-                [KeyboardButton(text="📱 Kontaktni ulashish", request_contact=True)],
+                [KeyboardButton(text="Kontaktni ulashish", request_contact=True)],
                 [KeyboardButton(text="⬅️ Orqaga")]
             ],
             resize_keyboard=True
         ),
     )
+
 
 # ==================== TELEFON VERIFICATION ====================
 @dp.message(VerifyStates.PHONE, F.content_type == ContentType.CONTACT)
@@ -757,10 +1034,9 @@ async def phone_contact_ok(message: Message, state: FSMContext):
     user_id = message.from_user.id
     contact = message.contact
 
-    # ❌ Boshqa odamning raqami bo‘lsa
     if not contact or contact.user_id != user_id:
         await message.answer(
-            "⚠️ Iltimos, faqat o‘z raqamingizni ulashing.\n"
+            "⚠️ Iltimos, faqat o'z raqamingizni ulashing.\n"
             "Pastdagi '📱 Kontaktni ulashish' tugmasidan foydalaning."
         )
         return
@@ -768,12 +1044,11 @@ async def phone_contact_ok(message: Message, state: FSMContext):
     phone = (contact.phone_number or "").strip()
     phone = phone if phone.startswith("+") else "+" + phone
     if not phone.startswith("+998"):
-        await message.answer("❌ Faqat O‘zbekiston raqamlari qabul qilinadi (+998...).")
+        await message.answer("❌ Faqat O'zbekiston raqamlari qabul qilinadi (+998...).")
         return
 
     await set_phone_verified(user_id, phone)
     await set_verified(user_id)
-    await state.clear()
 
     # ---------------- 2-XABAR + BONUS (faqat 1 marta) ----------------
     ref_by = await get_ref_by(user_id)
@@ -796,23 +1071,22 @@ async def phone_contact_ok(message: Message, state: FSMContext):
                 f"Siz taklif qilgan {invited_label} barcha tekshiruvlarni muvaffaqiyatli yakunladi! 👏\n\n"
                 f"💎 Sizga <b>{reward}</b> Almaz muvaffaqiyatli tarzda taqdim qilindi!\n"
                 f"👥 Tasdiqlangan umumiy takliflaringiz: <b>{total}</b>\n\n"
-                "Do‘stlaringizni taklif qilishda davom eting — ko‘proq do‘stlar → ko‘proq Almaz! 🚀"
+                "Do'stlaringizni taklif qilishda davom eting — ko'proq do'stlar → ko'proq Almaz! 🚀"
             )
 
             await bot.send_message(ref_by, txt, parse_mode="HTML")
-
-            # Liga sistemasi bo‘lsa
             await update_user_rank(ref_by, with_notification=True)
 
         except Exception as e:
-            print("Referral reward error:", e)
-            pass
+            log.warning("Referral reward error: %s", e)
 
-    # → Userga menyu
+    await state.clear()
+
     await message.answer(
-        "🎉 Telefon raqamingiz tasdiqlandi!\nEndi botdan to‘liq foydalanishingiz mumkin.",
+        "🎉 Telefon raqamingiz tasdiqlandi!\nEndi botdan to'liq foydalanishingiz mumkin.",
         reply_markup=main_menu
     )
+
 
 @dp.message(VerifyStates.PHONE)
 async def phone_contact_waiting(message: Message, state: FSMContext):
@@ -824,11 +1098,10 @@ async def phone_contact_waiting(message: Message, state: FSMContext):
         resize_keyboard=True
     )
     await message.answer(
-        "⚠️ Raqam qo‘lda yozilmadi.\n"
-        "Iltimos, pastdagi <b>“📱 Kontaktni ulashish”</b> tugmasidan foydalaning.",
+        "⚠️ Raqam qo'lda yozilmadi.\n"
+        "Iltimos, pastdagi <b>📱 Kontaktni ulashish</b> tugmasidan foydalaning.",
         parse_mode="HTML", reply_markup=kb
     )
-
 
 
 # ============== HELP ==============
@@ -925,14 +1198,21 @@ async def ai_chat(message: Message, state: FSMContext):
         await message.answer(device_block_response(), parse_mode="HTML")
         return
 
+    limit_ctx = await ensure_ai_limit(message, "chat")
+    if not limit_ctx:
+        return
+
     # 3) Anti-spam: faqat bitta aktiv so‘rov
     uid = message.from_user.id
     ACTIVE_AI.add(uid)
 
+    wait_msg = None
+    ai_task = None
     try:
         wait_msg = await message.answer("🧠 Javob tayyorlanmoqda...")
 
-        response = await get_ai_response(user_text, short=True)
+        ai_task = asyncio.create_task(get_ai_response(user_text, short=True))
+        response = await asyncio.wait_for(ai_task, timeout=AI_REQUEST_TIMEOUT)
 
         # loading xabarini o‘chiramiz
         try:
@@ -940,14 +1220,27 @@ async def ai_chat(message: Message, state: FSMContext):
         except:
             pass
 
-        await message.answer(response)
+        totals = await increment_limit(uid, "chat")
+        remaining, total = compute_remaining(limit_ctx, totals)
+        decorated = f"{response}\n\n{format_limit_footer(remaining, total)}"
+        await message.answer(decorated)
 
+    except asyncio.TimeoutError:
+        if ai_task:
+            ai_task.cancel()
+        if wait_msg:
+            try:
+                await bot.delete_message(message.chat.id, wait_msg.message_id)
+            except:
+                pass
+        await message.answer(AI_FALLBACK_MESSAGE)
     except Exception as e:
         # loadingni baribir o‘chirib qo‘yamiz
-        try:
-            await bot.delete_message(message.chat.id, wait_msg.message_id)
-        except:
-            pass
+        if wait_msg:
+            try:
+                await bot.delete_message(message.chat.id, wait_msg.message_id)
+            except:
+                pass
 
         await message.answer(f"❌ Xatolik: {e}")
 
@@ -1015,6 +1308,10 @@ async def ai_voice_chat(message: Message, state: FSMContext):
     if not user_text:
         return
 
+    limit_ctx = await ensure_ai_limit(message, "voice")
+    if not limit_ctx:
+        return
+
     # 🟡 1) PERSONAJ ANIQLASH — sening eski logikingni aynan qoldirdim
     lower = user_text.lower()
     persona = "ALOK"
@@ -1034,12 +1331,15 @@ async def ai_voice_chat(message: Message, state: FSMContext):
     uid = message.from_user.id
     ACTIVE_AI.add(uid)
 
+    wait = None
+    ai_task = None
     try:
         # 🌀 4) LOADING
         wait = await message.answer("🎭 Personaj javobi tayyorlanmoqda...")
 
         # 🤖 5) AI JAVOB
-        reply = await get_ai_response(prompt, short=True)
+        ai_task = asyncio.create_task(get_ai_response(prompt, short=True))
+        reply = await asyncio.wait_for(ai_task, timeout=AI_REQUEST_TIMEOUT)
 
         # 🧹 loadingni o‘chirish
         try:
@@ -1048,15 +1348,28 @@ async def ai_voice_chat(message: Message, state: FSMContext):
             pass
 
         # ✨ 6) NATIJA
-        await message.answer(reply)
+        totals = await increment_limit(uid, "voice")
+        remaining, total = compute_remaining(limit_ctx, totals)
+        decorated = f"{reply}\n\n{format_limit_footer(remaining, total)}"
+        await message.answer(decorated)
 
+    except asyncio.TimeoutError:
+        if ai_task:
+            ai_task.cancel()
+        if wait:
+            try:
+                await bot.delete_message(message.chat.id, wait.message_id)
+            except:
+                pass
+        await message.answer(AI_FALLBACK_MESSAGE)
     except Exception as e:
 
         # loadingni o‘chirishga harakat qilamiz
-        try:
-            await bot.delete_message(message.chat.id, wait.message_id)
-        except:
-            pass
+        if wait:
+            try:
+                await bot.delete_message(message.chat.id, wait.message_id)
+            except:
+                pass
 
         await message.answer(f"❌ Personaj AI xatosi: {e}")
 
@@ -1625,6 +1938,23 @@ def build_ff_settings_text(model: str, daraja: str, platforma: str, data):
 """
 
 
+def _build_device_payload(model: str) -> dict:
+    daraja, platforma = classify_device_model(model)
+    if daraja == "unknown":
+        return {"daraja": daraja, "platforma": platforma, "text": None}
+
+    if platforma == "iphone":
+        data = generate_iphone_settings(daraja)
+    else:
+        data = generate_android_settings(daraja)
+
+    text = build_ff_settings_text(model, daraja, platforma, data)
+    return {"daraja": daraja, "platforma": platforma, "text": text}
+
+
+async def prepare_device_response(model: str) -> dict:
+    return await asyncio.to_thread(_build_device_payload, model)
+
 
 @dp.message(F.text == "⚙️ Telefonga mos sozlamalar")
 async def ai_device_intro(message: Message, state: FSMContext):
@@ -1658,15 +1988,21 @@ async def ai_device_intro(message: Message, state: FSMContext):
 async def ai_device_chat(message: Message, state: FSMContext):
 
     uid = message.from_user.id
+    dev = (message.text or "").strip()
+
+    limit_ctx = await ensure_ai_limit(message, "device")
+    if not limit_ctx:
+        return
 
     # 🔒 Anti-spam: faqat bitta xabarni qabul qiladi
     ACTIVE_AI.add(uid)
 
+    device_task = None
     try:
-        dev = (message.text or "").strip()
-        daraja, platforma = classify_device_model(dev)
+        device_task = asyncio.create_task(prepare_device_response(dev))
+        payload = await asyncio.wait_for(device_task, timeout=AI_DEVICE_TIMEOUT)
 
-        if daraja == "unknown":
+        if payload.get("daraja") == "unknown":
             await message.answer(
                 "❗ Bu model bazada yo‘q.\n"
                 "Faqat mavjud ro‘yxatdagi real qurilmalardan foydalaning.",
@@ -1674,17 +2010,18 @@ async def ai_device_chat(message: Message, state: FSMContext):
             )
             return
 
-        # SETTINGS GENERATOR (sening eski tiziming o‘z holida)
-        if platforma == "iphone":
-            data = generate_iphone_settings(daraja)
-        else:
-            data = generate_android_settings(daraja)
-
         # FINAL BEAUTIFUL MESSAGE (5 bo‘limli)
-        text = build_ff_settings_text(dev, daraja, platforma, data)
+        text = payload["text"]
+        totals = await increment_limit(uid, "device")
+        remaining, total = compute_remaining(limit_ctx, totals)
+        footer = format_limit_footer(remaining, total, html=True)
 
-        await message.answer(text, parse_mode="HTML")
+        await message.answer(f"{text}\n\n{footer}", parse_mode="HTML")
 
+    except asyncio.TimeoutError:
+        if device_task:
+            device_task.cancel()
+        await message.answer(AI_FALLBACK_MESSAGE)
     except Exception as e:
         await message.answer(f"❌ Device AI xatosi: {e}")
 
@@ -1752,6 +2089,10 @@ async def nickname_generate(message: Message, state: FSMContext):
     if not text or len(text) < 2:
         return await message.answer("❗ Iltimos, kamida 2 harfli ism yoki uslub yozing.")
 
+    limit_ctx = await ensure_ai_limit(message, "nick")
+    if not limit_ctx:
+        return
+
     # -----------------------------
     # 4) 🔒 ANTI-SPAM YAMOQ
     #    — Aynan shu bo‘lim AI ishlatadi → bir vaqtning o‘zida faqat 1 so‘rov!
@@ -1768,19 +2109,22 @@ async def nickname_generate(message: Message, state: FSMContext):
         Foydalanuvchi bergan so‘z: {text}
 
         Talablar:
-        - Kamida 30 ta
+        - Kamida 20 ta
         - Turlik stil: Fire, Neon, Dark, Samurai, Cyber, Luxury, Cute, Minimal, Pro
         - Unicode, bold, italic, stylish shakllardan foydalansin
+        - Hech qanday Hatolik va kamchiliklar bo`lmasin / Adashish mumkin emas
         - Har bir nik 1 qator bo‘lsin
         - Takrorlanmasin
         - Juda sifatli bo‘lsin
+        - Haqiqatdan xam Premium Toifaga kiruvchi Stillar bo‘lsin
         - TikTok/FF Pro niklarga o‘xshash bo‘lsin
 
         Faqat RO‘YXAT HOLIDA chiqaring.
         """
 
         # AI javobini olish
-        response = await get_ai_response(prompt, short=False)
+        ai_task = asyncio.create_task(get_ai_response(prompt, short=False))
+        response = await asyncio.wait_for(ai_task, timeout=AI_REQUEST_TIMEOUT)
 
         # Loadingni o‘chiramiz
         try:
@@ -1789,18 +2133,30 @@ async def nickname_generate(message: Message, state: FSMContext):
             pass
 
         # Yakuniy javob
-        await message.answer(
-            f"✨ <b>Siz uchun tayyor niklar:</b>\n\n{response}",
-            parse_mode="HTML"
-        )
+        totals = await increment_limit(uid, "nick")
+        remaining, total = compute_remaining(limit_ctx, totals)
+        footer = format_limit_footer(remaining, total, html=True)
+        final_text = f"✨ <b>Siz uchun tayyor niklar:</b>\n\n{response}\n\n{footer}"
 
+        await message.answer(final_text, parse_mode="HTML")
+
+    except asyncio.TimeoutError:
+        if ai_task:
+            ai_task.cancel()
+        if loading:
+            try:
+                await loading.delete()
+            except:
+                pass
+        await message.answer(AI_FALLBACK_MESSAGE)
     except Exception as e:
 
         # Loadingni baribir yo‘q qilishga urinib ko‘ramiz
-        try:
-            await loading.delete()
-        except:
-            pass
+        if loading:
+            try:
+                await loading.delete()
+            except:
+                pass
 
         await message.answer(f"❌ Nick AI xatosi: {e}")
 
@@ -1929,9 +2285,24 @@ async def show_leaderboard_handler(message: Message):
     for i, (username, almaz) in enumerate(leaders[:15], 1):
         medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else "⭐"
         text += f"{medal} @{(username or 'Anonim')} — 💎 {almaz}\n"
-    await message.answer(text, parse_mode="HTML")
+    proof_kb = await build_proof_keyboard()
+    await message.answer(text, parse_mode="HTML", reply_markup=proof_kb)
 
 
+@dp.callback_query(F.data == PROOF_CHANNEL_BUTTON)
+async def proof_channel_button_handler(cb: CallbackQuery):
+    channel_value = await get_proof_channel_value()
+    if not channel_value:
+        await cb.answer("❌ Isbotlar kanali hali sozlanmagan.", show_alert=True)
+        return
+
+    url = build_proof_channel_url(channel_value)
+    if url:
+        await cb.message.answer(f"📜 Isbotlar kanali: {url}")
+        await cb.answer("🔗 Havola yuborildi.", show_alert=True)
+        return
+
+    await cb.answer("ℹ️ Kanal maxfiy formatda saqlangan. Havola mavjud emas.", show_alert=True)
 @dp.message(F.text == "💎 Almaz ishlash")
 async def earn_almaz(message: Message):
     if await guard_common(message):
@@ -2176,6 +2547,8 @@ async def withdraw_approve(cb: CallbackQuery):
     except Exception:
         pass
 
+    await send_proof_receipt(req_id, user_id, amount, ff_id)
+
     await cb.answer("So‘rov tasdiqlandi.")
 
 
@@ -2320,6 +2693,63 @@ async def show_groups_handler(message: Message):
         return await message.answer("📭 Guruhlar ro‘yxati bo‘sh.")
     text = "📋 <b>Guruhlar:</b>\n\n" + "\n".join(f"🔹 {title} — <code>{gid}</code>" for gid, title in groups)
     await message.answer(text, parse_mode="HTML")
+
+
+# --- Isbotlar kanali boshqaruvi ---
+@dp.message(F.text == "📜 Isbotlar kanali")
+async def proof_channel_prompt(message: Message, state: FSMContext):
+    if not (message.from_user.id == OWNER_ID or await is_admin(message.from_user.id)):
+        return
+
+    current = await get_proof_channel_value()
+    current_text = f"<code>{current}</code>" if current else "❌ Sozlanmagan"
+    info = (
+        "📜 <b>Isbotlar kanali</b>\n\n"
+        "Bot tasdiqlangan almaz yechish cheklarining nusxasini shu kanalda joylaydi.\n"
+        "Botni kanalga admin qiling va <b>@username</b> yoki <b>-100...</b> ID yuboring.\n"
+        "Sozlamani o'chirish uchun <b>0</b> yuboring.\n"
+        "Bekor qilish uchun <b>⬅️ Orqaga</b> tugmasidan foydalaning.\n\n"
+        f"Hozirgi qiymat: {current_text}\n"
+        "ℹ️ Kanal maxfiy ID bo'lsa, foydalanuvchilar uchun tugma havola bera olmaydi."
+    )
+    await state.set_state(ProofChannelSetup.WAITING)
+    await message.answer(info, parse_mode="HTML", reply_markup=back_kb)
+
+
+@dp.message(F.text == "⬅️ Orqaga", StateFilter(ProofChannelSetup.WAITING))
+async def proof_channel_cancel(message: Message, state: FSMContext):
+    if not (message.from_user.id == OWNER_ID or await is_admin(message.from_user.id)):
+        return
+    await state.clear()
+    await message.answer("❎ Isbotlar kanali sozlamalari bekor qilindi.", reply_markup=admin_menu)
+
+
+@dp.message(StateFilter(ProofChannelSetup.WAITING))
+async def proof_channel_save(message: Message, state: FSMContext):
+    if not (message.from_user.id == OWNER_ID or await is_admin(message.from_user.id)):
+        return
+    raw = (message.text or "").strip()
+    try:
+        normalized = normalize_proof_channel_value(raw)
+    except ValueError as exc:
+        await message.answer(f"❌ {exc}", reply_markup=back_kb)
+        return
+
+    await state.clear()
+    if normalized is None:
+        await delete_setting(PROOF_CHANNEL_SETTING_KEY)
+        await message.answer("ℹ️ Isbotlar kanali o‘chirildi.", reply_markup=admin_menu)
+        return
+
+    await set_setting(PROOF_CHANNEL_SETTING_KEY, normalized)
+    url_hint = build_proof_channel_url(normalized)
+    extra = f"\n🔗 Havola: {url_hint}" if url_hint else "\nℹ️ Kanal ID ko‘rinishida saqlandi."
+    await message.answer(
+        "✅ Isbotlar kanali yangilandi.\n"
+        f"Saqlangan qiymat: <code>{normalized}</code>{extra}",
+        parse_mode="HTML",
+        reply_markup=admin_menu
+    )
 
 
 # --- Dynamic matnlar tahriri ---
@@ -2614,6 +3044,21 @@ async def give_almaz_exec(message: Message, state: FSMContext):
         reply_markup=admin_menu
     )
 
+@dp.message(F.text == "💾 Backup yaratish")
+async def create_backup(message: Message):
+    if not await is_owner_or_admin(message.from_user.id):
+        return
+    result = await backup_database()
+    if result.startswith("Backup xatosi"):
+        await message.answer(f"❌ {result}", reply_markup=admin_menu)
+    else:
+        await message.answer(
+            f"✅ Baza muvaffaqiyatli zaxiralandi!\n📁 Fayl: <code>{result}</code>",
+            parse_mode="HTML",
+            reply_markup=admin_menu
+        )
+
+
 @dp.message(F.text == "🔧 Referal almaz qiymati")
 async def change_ref_reward(message: Message, state: FSMContext):
     if not await is_owner_or_admin(message.from_user.id):
@@ -2757,6 +3202,67 @@ async def rank_how_to_handler(cb: CallbackQuery):
 
     await cb.message.answer(text, parse_mode="HTML")
     await cb.answer()
+
+
+@dp.callback_query(F.data == "limit_how")
+async def limit_how_handler(cb: CallbackQuery):
+    text = (
+        "📈 <b>AI LIMITLARNI OSHIRISH YO‘LLARI</b>\n\n"
+        "AI limitlaring o‘z ligangga bog‘liq.\n"
+        "Ligani oshirishning 3 yo‘li bor:\n\n"
+        "1️⃣ Botda faol bo‘lish\n"
+        "— AI xizmatlaridan muntazam foydalanish\n"
+        "— Account verifikatsiyasi (telefon raqam bilan)\n"
+        "— Referal chaqirish\n\n"
+        "2️⃣ Yangi Liga darajasiga chiqish\n"
+        "Har bir liga avvalgisidan ko‘proq limit beradi.\n\n"
+        "3️⃣ Bot ichidagi maxsus bonuslar\n"
+        "— Vaqti-vaqti bilan beriladigan promo kodlar\n"
+        "— Admin tomonidan beriladigan bonuslar\n\n"
+        "🎯 Qancha baland Liga → shuncha ko‘p Kunlik AI limiti."
+    )
+    await cb.message.answer(text, parse_mode="HTML")
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "limit_info")
+async def limit_info_handler(cb: CallbackQuery):
+    text = (
+        "🏆 <b>LIGALAR VA KUNLIK AI LIMITLARI</b>\n\n"
+        "🥉 <b>Bronze</b>\n"
+        "• Suhbat – 10 ta javob\n"
+        "• Personaj – 4 ta javob\n"
+        "• Qurilma – 2 ta javob\n"
+        "• Nick – 3 ta javob\n\n"
+        "🥈 <b>Silver</b>\n"
+        "• Suhbat – 13 ta javob\n"
+        "• Personaj – 3 ta javob\n"
+        "• Qurilma – 3 ta javob\n"
+        "• Nick – 5 ta javob\n\n"
+        "🥇 <b>Gold</b>\n"
+        "• Suhbat – 15 ta javob\n"
+        "• Personaj – 4 ta javob\n"
+        "• Qurilma – 4 ta javob\n"
+        "• Nick – 6 ta javob\n\n"
+        "💎 <b>Diamond</b>\n"
+        "• Suhbat – 17 ta javob\n"
+        "• Personaj – 5 ta javob\n"
+        "• Qurilma – 5 ta javob\n"
+        "• Nick – 7 ta javob\n\n"
+        "🔱 <b>Master</b>\n"
+        "• Suhbat – 20 ta javob\n"
+        "• Personaj – 7 ta javob\n"
+        "• Qurilma – 7 ta javob\n"
+        "• Nick – 8 ta javob\n\n"
+        "👑🔥 <b>GrandMaster</b>\n"
+        "• Suhbat – 30 ta javob\n"
+        "• Personaj – 10 ta javob\n"
+        "• Qurilma – 10 ta javob\n"
+        "• Nick – 10 ta javob"
+    )
+    await cb.message.answer(text, parse_mode="HTML")
+    await cb.answer()
+
 
 # --- Tanaffus berish ---
 @dp.message(F.text == "⏳ Tanaffus berish")

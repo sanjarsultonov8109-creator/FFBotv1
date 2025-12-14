@@ -1,12 +1,18 @@
 import os
 import asyncio
 from typing import Optional
+
+import aiohttp
 from dotenv import load_dotenv
 
 load_dotenv()
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+AI_HTTP_TIMEOUT = int(os.getenv("AI_HTTP_TIMEOUT", "50"))
+
+_http_session: Optional[aiohttp.ClientSession] = None
+_http_session_lock = asyncio.Lock()
 
 
 # OpenAI SDK (v1) mijoz
@@ -79,20 +85,22 @@ async def _openai_chat(prompt: str, model: Optional[str] = None) -> str:
     return await asyncio.to_thread(_call)
 
 
+async def _get_http_session() -> aiohttp.ClientSession:
+    global _http_session
+    if _http_session and not _http_session.closed:
+        return _http_session
+
+    async with _http_session_lock:
+        if _http_session is None or _http_session.closed:
+            timeout = aiohttp.ClientTimeout(total=AI_HTTP_TIMEOUT)
+            _http_session = aiohttp.ClientSession(timeout=timeout)
+    return _http_session
+
+
 # =========================
 # 🔥 Foydalanuvchi uchun AI javobi
 # =========================
 
-
-import aiohttp
-import os
-
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-
-import aiohttp
-import os
-
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
 async def get_ai_response(prompt: str, short: bool = False) -> str:
     """
